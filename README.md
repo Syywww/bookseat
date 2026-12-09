@@ -1,8 +1,32 @@
 # bookseat
 
-基于 Spring Boot 的场馆座位预约与并发锁座系统。
+> 场馆座位预约系统：以「座位 × 时段」为最小资源单元，用 Redis 原子锁解决高并发下的重复占座问题。
 
-图书馆、自习室、体育馆等场馆在预约高峰期存在三个问题：座位重复占用、锁位不释放、缓存与数据库状态不一致。本项目以「座位 × 时段」为最小资源单元，通过 Redis 原子锁座、数据库唯一索引兜底、超时自动释放三条链路解决上述问题，并用压测数据验证。
+![Java](https://img.shields.io/badge/Java-21-orange)
+![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.2.0-brightgreen)
+![MySQL](https://img.shields.io/badge/MySQL-8.0-blue)
+![Redis](https://img.shields.io/badge/Redis-7.2-red)
+![License](https://img.shields.io/badge/License-MIT-lightgrey)
+
+## 背景
+
+图书馆、自习室、体育馆等场馆在预约高峰期普遍存在三个问题：
+
+1. **重复占用**：两人同时锁定同一座位，数据库出现两条预约记录
+2. **锁不释放**：下单后放弃支付，座位长期占用，资源空转
+3. **状态不一致**：缓存显示可约，数据库实际已占用，用户反复失败
+
+本项目不追求功能新颖，重点是**保证这些操作在并发下不出错**。
+
+## 设计要点
+
+| # | 机制 | 解决的问题 |
+|---|---|---|
+| 1 | 时段切片（30 分钟预生成） | 区间重叠判断复杂、查询慢 |
+| 2 | Redis Lua 原子锁座 | 多时段批量锁的全成功或全失败 |
+| 3 | `seat_slot(seat_id, slot_id)` 唯一索引 | 缓存失效时的最终一致性 |
+| 4 | 请求号唯一索引 + 乐观锁 | 重复提交、并发覆盖 |
+| 5 | 锁 TTL + 延迟任务 | 超时未支付自动释放 |
 
 ## 技术栈
 
@@ -12,14 +36,24 @@
 | 数据 | MySQL 8.0 / Redis 7.2 |
 | 前端 | Vue 3 + Element Plus（独立仓库，待建） |
 | 压测 | Apache JMeter 5.6 |
-| 构建 | Maven（使用 Wrapper，Maven 3.9.11） |
+| 构建 | Maven Wrapper（Maven 3.9.11） |
 
-## 本地启动
+## 已验证结果
 
-### 1. 准备中间件
+| 场景 | 结果 |
+|---|---|
+| 100 线程抢同一座位 | 成功 1 个，其余全部被拒 |
+| 重复锁同一座位 | `success: false`，提示已被占用 |
+| 锁 TTL | 约 900,000 ms（15 分钟）自动过期 |
+| 多时段批量锁 | 2 个时段同时锁定，释放时同时删除 |
 
-- MySQL 8.0（服务名 `MySQL80`，端口 3306）
-- Redis 7.2（项目外启动，端口 6379）
+## 快速开始
+
+### 1. 环境要求
+
+- JDK 21
+- MySQL 8.0
+- Redis 7.x
 
 ### 2. 初始化数据库
 
@@ -27,40 +61,46 @@
 mysql -u root -p < sql/01_schema.sql
 ```
 
-### 数据库密码
+### 3. 提供数据库密码
 
-数据库密码**不写入仓库**。启动前通过环境变量提供：
+密码不写入仓库，启动时通过环境变量传入：
 
 ```bash
-export SPRING_DATASOURCE_PASSWORD=你的密码     # Git Bash / Linux
-set SPRING_DATASOURCE_PASSWORD=你的密码        # Windows cmd
+export SPRING_DATASOURCE_PASSWORD=你的密码   # Git Bash / Linux
+set SPRING_DATASOURCE_PASSWORD=你的密码      # Windows cmd
 ```
 
-IDEA 中可在 `Run → Edit Configurations → Environment variables` 里配置同一变量。
+IDEA 中在 `Run → Edit Configurations → Environment variables` 配置同名变量。
 
-### 3. 启动应用
+### 4. 启动
 
 ```bash
 ./mvnw spring-boot:run
 ```
 
-默认端口 **8081**（8080 常被本机其他程序占用）。
+默认端口 **8081**。
 
-### 4. 健康检查
+### 5. 验证
 
 ```bash
 curl http://localhost:8081/api/ping
 # {"app":"ok","db":"ok","redis":"ok"}
 ```
 
-## 主要接口
+## 接口
 
-| 接口 | 说明 |
-|---|---|
-| `GET /api/ping` | 应用、数据库、Redis 连通性检查 |
-| `POST /api/seat/lock` | 锁座（参数 seatId、slots、requestId） |
-| `POST /api/seat/release` | 释放锁 |
-| `GET /api/seat/ttl` | 查询锁剩余过期时间 |
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/ping` | 应用 / 数据库 / Redis 连通性检查 |
+| POST | `/api/seat/lock` | 锁座，参数 `seatId`、`slots`、`requestId` |
+| POST | `/api/seat/release` | 释放锁，需传加锁时的 `requestId` |
+| GET | `/api/seat/ttl` | 查询锁剩余过期时间 |
+
+锁座示例：
+
+```bash
+curl -X POST "http://localhost:8081/api/seat/lock"   --data-urlencode "seatId=1"   --data-urlencode "slots=2026-12-10#14:00,2026-12-10#14:30"   --data-urlencode "requestId=req-001"
+```
 
 ## 目录结构
 
@@ -69,28 +109,28 @@ bookseat/
 ├─ src/main/java/com/syw/bookseat/
 │   ├─ controller/     接口层
 │   ├─ service/        业务逻辑
-│   ├─ mapper/         数据访问
-│   ├─ entity/         数据库实体
-│   ├─ dto/ vo/        入参出参
-│   ├─ config/         配置类
-│   ├─ common/         统一返回、异常、工具
-│   ├─ job/            定时任务
-│   └─ security/       鉴权
+│   ├─ mapper/         数据访问（待建）
+│   ├─ entity/         数据库实体（待建）
+│   ├─ dto/ vo/        入参出参（待建）
+│   ├─ config/         配置类（待建）
+│   ├─ common/         统一返回、异常（待建）
+│   ├─ job/            定时任务（待建）
+│   └─ security/       鉴权（待建）
 ├─ src/main/resources/
 │   ├─ application.properties
-│   └─ lua/            锁座 Lua 脚本
-├─ sql/                建表脚本
-├─ docs/               设计与接口文档
+│   └─ lua/            锁座脚本
+├─ sql/                建表脚本（18 张表）
+├─ docs/               架构说明
 ├─ jmeter/             压测计划
 └─ README.md
 ```
 
 ## 开发进度
 
-- [x] 环境搭建与项目初始化
-- [x] Spring Boot + MySQL + Redis 连通验证
-- [x] Redis 原子锁座内核（Lua 脚本）
-- [x] 并发验证：100 线程抢同一座位，成功数 = 1
+- [x] 环境与项目初始化
+- [x] MySQL / Redis 连通验证
+- [x] Redis 原子锁座内核
+- [x] 并发验证（100 线程 → 1 成功）
 - [ ] 用户与权限
 - [ ] 场馆与座位资源
 - [ ] 预约订单与支付
@@ -99,10 +139,15 @@ bookseat/
 - [ ] 信用与违约
 - [ ] 统计与通知
 
-## 设计要点
+## 常见问题
 
-1. **时段切片**：营业时间按 30 分钟预生成时段，预约以「座位 × 时段」为单位，冲突判断退化为一次唯一索引查询。
-2. **原子锁座**：多座位多时段在单个 Lua 脚本内完成「检查全部 + 写入全部」，避免半成功。
-3. **数据库兜底**：`seat_slot(seat_id, slot_id)` 唯一索引是防重座的最终防线，缓存失效也不会超卖。
-4. **超时释放**：锁带 TTL，订单超时未支付由延迟任务释放座位。
-5. **接口幂等**：`reservation_order.request_id` 唯一索引，重复提交只产生一条订单。
+| 现象 | 原因 | 解决 |
+|---|---|---|
+| `Access denied for user 'root'` | 未设置密码环境变量 | 配置 `SPRING_DATASOURCE_PASSWORD` |
+| `Port 8081 was already in use` | 端口被占用 | 改 `server.port` 或结束占用进程 |
+| `Unable to connect to Redis` | Redis 未启动 | 启动 `redis-server` |
+| `Public Key Retrieval is not allowed` | MySQL 8 默认认证 | 见 docs/架构说明.md |
+
+## License
+
+[MIT](LICENSE)
