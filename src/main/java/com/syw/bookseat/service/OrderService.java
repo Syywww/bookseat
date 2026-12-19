@@ -1,6 +1,7 @@
 package com.syw.bookseat.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.syw.bookseat.common.OrderStatus;
 import com.syw.bookseat.dto.CreateOrderRequest;
 import com.syw.bookseat.entity.Area;
@@ -17,6 +18,7 @@ import com.syw.bookseat.mapper.ReservationOrderMapper;
 import com.syw.bookseat.mapper.SeatMapper;
 import com.syw.bookseat.mapper.SeatSlotMapper;
 import com.syw.bookseat.mapper.TimeSlotMapper;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -33,7 +35,6 @@ import java.util.concurrent.ThreadLocalRandom;
 public class OrderService {
 
     private static final BigDecimal UNIT_PRICE = new BigDecimal("2.00");
-    private static final int EXPIRE_MINUTES = 15;
 
     private final ReservationOrderMapper orderMapper;
     private final OrderItemMapper itemMapper;
@@ -43,6 +44,7 @@ public class OrderService {
     private final AreaMapper areaMapper;
     private final TimeSlotMapper timeSlotMapper;
     private final SeatLockService seatLockService;
+    private final long expireMinutes;
 
     public OrderService(ReservationOrderMapper orderMapper,
                         OrderItemMapper itemMapper,
@@ -51,7 +53,8 @@ public class OrderService {
                         SeatMapper seatMapper,
                         AreaMapper areaMapper,
                         TimeSlotMapper timeSlotMapper,
-                        SeatLockService seatLockService) {
+                        SeatLockService seatLockService,
+                        @Value("${order.expire-minutes:15}") long expireMinutes) {
         this.orderMapper = orderMapper;
         this.itemMapper = itemMapper;
         this.seatSlotMapper = seatSlotMapper;
@@ -60,6 +63,7 @@ public class OrderService {
         this.areaMapper = areaMapper;
         this.timeSlotMapper = timeSlotMapper;
         this.seatLockService = seatLockService;
+        this.expireMinutes = expireMinutes;
     }
 
     @Transactional
@@ -117,7 +121,7 @@ public class OrderService {
         order.setVenueId(venueId);
         order.setTotalAmount(UNIT_PRICE.multiply(BigDecimal.valueOf(slots.size())));
         order.setStatus(OrderStatus.CREATED);
-        order.setExpireAt(LocalDateTime.now().plusMinutes(EXPIRE_MINUTES));
+        order.setExpireAt(LocalDateTime.now().plusMinutes(expireMinutes));
         orderMapper.insert(order);
 
         for (TimeSlot slot : slots) {
@@ -212,6 +216,40 @@ public class OrderService {
         result.put("order", order);
         result.put("items", items);
         return result;
+    }
+
+    @Transactional
+    public int releaseTimeoutOrders() {
+        LocalDateTime now = LocalDateTime.now();
+        List<ReservationOrder> expired = orderMapper.selectList(new LambdaQueryWrapper<ReservationOrder>()
+                .eq(ReservationOrder::getStatus, OrderStatus.CREATED)
+                .lt(ReservationOrder::getExpireAt, now)
+                .orderByAsc(ReservationOrder::getId)
+                .last("limit 200"));
+
+        int released = 0;
+        for (ReservationOrder order : expired) {
+            // 条件更新：只有仍是 CREATED 的才能改成 TIMEOUT，重复执行/并发执行只有一个能成功
+            int updated = orderMapper.update(null, new LambdaUpdateWrapper<ReservationOrder>()
+                    .eq(ReservationOrder::getId, order.getId())
+                    .eq(ReservationOrder::getStatus, OrderStatus.CREATED)
+                    .set(ReservationOrder::getStatus, OrderStatus.TIMEOUT));
+            if (updated == 0) {
+                continue;
+            }
+
+            List<OrderItem> items = itemMapper.selectList(
+                    new LambdaQueryWrapper<OrderItem>().eq(OrderItem::getOrderId, order.getId()));
+            seatSlotMapper.delete(
+                    new LambdaQueryWrapper<SeatSlot>().eq(SeatSlot::getOrderId, order.getId()));
+
+            if (!items.isEmpty()) {
+                List<String> slotKeys = items.stream().map(i -> String.valueOf(i.getSlotId())).toList();
+                seatLockService.release(items.get(0).getSeatId(), slotKeys, order.getRequestId());
+            }
+            released++;
+        }
+        return released;
     }
 
     private ReservationOrder getOwned(Long userId, Long orderId) {
