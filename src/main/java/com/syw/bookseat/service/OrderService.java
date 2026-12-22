@@ -44,6 +44,7 @@ public class OrderService {
     private final AreaMapper areaMapper;
     private final TimeSlotMapper timeSlotMapper;
     private final SeatLockService seatLockService;
+    private final WaitlistService waitlistService;
     private final long expireMinutes;
 
     public OrderService(ReservationOrderMapper orderMapper,
@@ -54,6 +55,7 @@ public class OrderService {
                         AreaMapper areaMapper,
                         TimeSlotMapper timeSlotMapper,
                         SeatLockService seatLockService,
+                        WaitlistService waitlistService,
                         @Value("${order.expire-minutes:15}") long expireMinutes) {
         this.orderMapper = orderMapper;
         this.itemMapper = itemMapper;
@@ -63,6 +65,7 @@ public class OrderService {
         this.areaMapper = areaMapper;
         this.timeSlotMapper = timeSlotMapper;
         this.seatLockService = seatLockService;
+        this.waitlistService = waitlistService;
         this.expireMinutes = expireMinutes;
     }
 
@@ -199,6 +202,9 @@ public class OrderService {
         if (!items.isEmpty()) {
             List<String> slotKeys = items.stream().map(i -> String.valueOf(i.getSlotId())).toList();
             seatLockService.release(items.get(0).getSeatId(), slotKeys, order.getRequestId());
+            for (OrderItem item : items) {
+                waitlistService.offerNext(item.getSeatId(), item.getSlotId());
+            }
         }
         return toResult(order, false);
     }
@@ -246,6 +252,9 @@ public class OrderService {
             if (!items.isEmpty()) {
                 List<String> slotKeys = items.stream().map(i -> String.valueOf(i.getSlotId())).toList();
                 seatLockService.release(items.get(0).getSeatId(), slotKeys, order.getRequestId());
+                for (OrderItem item : items) {
+                    waitlistService.offerNext(item.getSeatId(), item.getSlotId());
+                }
             }
             released++;
         }
