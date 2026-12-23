@@ -105,6 +105,12 @@ public class WaitlistService {
 
     /** 座位释放后调用：给队首一个限时补位机会 */
     public WaitlistEntry offerNext(Long seatId, Long slotId) {
+        Long occupied = seatSlotMapper.selectCount(new LambdaQueryWrapper<SeatSlot>()
+                .eq(SeatSlot::getSeatId, seatId)
+                .eq(SeatSlot::getSlotId, slotId));
+        if (occupied != null && occupied > 0) {
+            return null;
+        }
         for (int attempt = 0; attempt < 3; attempt++) {
             WaitlistEntry head = waitlistMapper.selectOne(new LambdaQueryWrapper<WaitlistEntry>()
                     .eq(WaitlistEntry::getSeatId, seatId)
@@ -130,6 +136,30 @@ public class WaitlistService {
             }
         }
         return null;
+    }
+
+    /** 补位超时未确认：标记 EXPIRED，并把座位补下一位 */
+    public int expireOffers() {
+        List<WaitlistEntry> expired = waitlistMapper.selectList(new LambdaQueryWrapper<WaitlistEntry>()
+                .eq(WaitlistEntry::getStatus, "OFFERED")
+                .lt(WaitlistEntry::getExpireAt, LocalDateTime.now())
+                .orderByAsc(WaitlistEntry::getId)
+                .last("limit 200"));
+
+        int count = 0;
+        for (WaitlistEntry e : expired) {
+            int updated = waitlistMapper.update(null, new LambdaUpdateWrapper<WaitlistEntry>()
+                    .eq(WaitlistEntry::getId, e.getId())
+                    .eq(WaitlistEntry::getStatus, "OFFERED")
+                    .set(WaitlistEntry::getStatus, "EXPIRED"));
+            if (updated == 0) {
+                continue;
+            }
+            count++;
+            log.info("候补[{}]补位超时，已失效，顺延下一位", e.getId());
+            offerNext(e.getSeatId(), e.getSlotId());
+        }
+        return count;
     }
 
     public WaitlistEntry getEntry(Long id) {

@@ -45,6 +45,7 @@ public class OrderService {
     private final TimeSlotMapper timeSlotMapper;
     private final SeatLockService seatLockService;
     private final WaitlistService waitlistService;
+    private final CreditService creditService;
     private final long expireMinutes;
 
     public OrderService(ReservationOrderMapper orderMapper,
@@ -56,6 +57,7 @@ public class OrderService {
                         TimeSlotMapper timeSlotMapper,
                         SeatLockService seatLockService,
                         WaitlistService waitlistService,
+                        CreditService creditService,
                         @Value("${order.expire-minutes:15}") long expireMinutes) {
         this.orderMapper = orderMapper;
         this.itemMapper = itemMapper;
@@ -66,6 +68,7 @@ public class OrderService {
         this.timeSlotMapper = timeSlotMapper;
         this.seatLockService = seatLockService;
         this.waitlistService = waitlistService;
+        this.creditService = creditService;
         this.expireMinutes = expireMinutes;
     }
 
@@ -82,6 +85,10 @@ public class OrderService {
                 .eq(ReservationOrder::getRequestId, req.getRequestId()));
         if (existed != null) {
             return toResult(existed, true);
+        }
+
+        if (!creditService.canBook(userId)) {
+            throw new IllegalArgumentException("信用分过低，暂不能预约");
         }
 
         Seat seat = seatMapper.selectById(req.getSeatId());
